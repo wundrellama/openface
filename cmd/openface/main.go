@@ -2679,7 +2679,7 @@ func cmdSeedHFCache(args []string) error {
 	noHashCache := fs.Bool("no-hash-cache", false, "Hash and verify everything from scratch: ignore the hash cache and recorded piece completion")
 	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.1 default, 1.0 legacy)")
 	var trustedSymlinkRootFlags multiStringFlag
-	fs.Var(&trustedSymlinkRootFlags, "trusted-symlink-root", "Extra directory that snapshot symlinks may resolve into when staging (repeatable; e.g. a read-only archive of `hf download --local-dir` folders exposed through a hub-layout symlink view)")
+	fs.Var(&trustedSymlinkRootFlags, "trusted-symlink-root", "Extra directory that snapshot symlinks may resolve into when staging (repeatable; e.g. a read-only archive of hf download --local-dir folders exposed through a hub-layout symlink view)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
