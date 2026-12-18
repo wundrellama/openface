@@ -2678,7 +2678,13 @@ func cmdSeedHFCache(args []string) error {
 	hashCacheDir := fs.String("hash-cache", "", "Directory of saved per-file hashes; files unchanged since an earlier run (same path, inode, size, mtime, ctime) are not read again (default <out>/hash-cache)")
 	noHashCache := fs.Bool("no-hash-cache", false, "Hash and verify everything from scratch: ignore the hash cache and recorded piece completion")
 	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.1 default, 1.0 legacy)")
+	var trustedSymlinkRootFlags multiStringFlag
+	fs.Var(&trustedSymlinkRootFlags, "trusted-symlink-root", "Extra directory that snapshot symlinks may resolve into when staging (repeatable; e.g. a read-only archive of `hf download --local-dir` folders exposed through a hub-layout symlink view)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+	trustedSymlinkRoots, err := resolveTrustedSymlinkRoots(trustedSymlinkRootFlags)
+	if err != nil {
 		return err
 	}
 	packingVersionExplicit := false
@@ -2923,7 +2929,7 @@ func cmdSeedHFCache(args []string) error {
 		if activeInfoHashes[item.infoHashV2] {
 			return false
 		}
-		if _, err := stageCacheSeedCandidate(seedRoot, item); err != nil {
+		if _, err := stageCacheSeedCandidate(seedRoot, item, trustedSymlinkRoots...); err != nil {
 			fmt.Printf("  [seed] skipped %s (stage error: %v)\n", item.snap.RepoID, err)
 			return false
 		}
@@ -3259,9 +3265,9 @@ func packAndEvaluateCachedSnapshot(
 	return packRes, usedProfile, webSeeds, cand, unindexed, corruptedMsg, err
 }
 
-func stageCacheSeedCandidate(seedRoot string, item *cacheSeedCandidate) (string, error) {
+func stageCacheSeedCandidate(seedRoot string, item *cacheSeedCandidate, trustedRoots ...string) (string, error) {
 	targetRoot := filepath.Join(seedRoot, item.torrentName)
-	if err := stageZeroCopySymlinkTree(item.snap.SnapshotPath, targetRoot, item.stageFiles); err != nil {
+	if err := stageZeroCopySymlinkTree(item.snap.SnapshotPath, targetRoot, item.stageFiles, trustedRoots...); err != nil {
 		return "", err
 	}
 	if len(item.torrentBytes) > 0 {
@@ -3561,8 +3567,9 @@ func submitArchiveJobToCatalog(ctx context.Context, httpClient *http.Client, api
 // and never writes metadata or .pad files inside ~/.cache/huggingface/hub.
 // Any symlink inside snapshotDir must resolve to a regular file strictly inside the snapshot's own
 // Hugging Face repo cache root (e.g. models--org--repo/blobs/<sha256>) to prevent exfiltrating
-// arbitrary host files via planted symlinks.
-func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpack.PackedFile) error {
+// arbitrary host files via planted symlinks. trustedRoots (already absolute and symlink-resolved,
+// see resolveTrustedSymlinkRoots) are operator-approved extra directories a source may resolve into.
+func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpack.PackedFile, trustedRoots ...string) error {
 	cleanRoot := filepath.Clean(targetRoot)
 	if cleanRoot == "" || cleanRoot == "." || cleanRoot == string(filepath.Separator) {
 		return fmt.Errorf("unsafe symlink staging root %q", targetRoot)
@@ -3598,7 +3605,7 @@ func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpac
 		if err != nil {
 			return fmt.Errorf("resolve source file %q: %w", f.Path, err)
 		}
-		if realSrc != allowedSourceRoot && !strings.HasPrefix(realSrc, allowedSourceRoot+string(filepath.Separator)) {
+		if !pathWithinRoot(realSrc, allowedSourceRoot) && !pathWithinAnyRoot(realSrc, trustedRoots) {
 			return fmt.Errorf("SECURITY: refusing symlink outside HF cache root for %q", f.Path)
 		}
 		fi, statErr := os.Stat(realSrc)
@@ -3633,6 +3640,52 @@ func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpac
 		}
 	}
 	return nil
+}
+
+func pathWithinRoot(p, root string) bool {
+	if root == string(filepath.Separator) {
+		return true
+	}
+	return p == root || strings.HasPrefix(p, root+string(filepath.Separator))
+}
+
+func pathWithinAnyRoot(p string, roots []string) bool {
+	for _, r := range roots {
+		if pathWithinRoot(p, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveTrustedSymlinkRoots makes each --trusted-symlink-root absolute and symlink-resolved so the
+// containment check compares real paths. The filesystem root is refused: it would disable the check.
+func resolveTrustedSymlinkRoots(raw []string) ([]string, error) {
+	var out []string
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			abs, err := filepath.Abs(part)
+			if err != nil {
+				return nil, fmt.Errorf("invalid --trusted-symlink-root %q: %w", part, err)
+			}
+			real, err := filepath.EvalSymlinks(abs)
+			if err != nil {
+				return nil, fmt.Errorf("invalid --trusted-symlink-root %q: %w", part, err)
+			}
+			if fi, err := os.Stat(real); err != nil || !fi.IsDir() {
+				return nil, fmt.Errorf("invalid --trusted-symlink-root %q: not a directory", part)
+			}
+			if real == string(filepath.Separator) || filepath.Dir(real) == real {
+				return nil, fmt.Errorf("refusing --trusted-symlink-root %q: filesystem root disables symlink confinement", part)
+			}
+			out = append(out, real)
+		}
+	}
+	return out, nil
 }
 
 func copyFileIndependent(src, dst string) error {
