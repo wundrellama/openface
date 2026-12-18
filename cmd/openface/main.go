@@ -2678,6 +2678,7 @@ func cmdSeedHFCache(args []string) error {
 	hashCacheDir := fs.String("hash-cache", "", "Directory of saved per-file hashes; files unchanged since an earlier run (same path, inode, size, mtime, ctime) are not read again (default <out>/hash-cache)")
 	noHashCache := fs.Bool("no-hash-cache", false, "Hash and verify everything from scratch: ignore the hash cache and recorded piece completion")
 	packingVersion := fs.String("packing-version", torrentpack.DefaultPackProfile, "Canonical packing standard version (1.1 default, 1.0 legacy)")
+	alsoPack := fs.String("also-pack", "", "Also seed this run's own pack of each catalog-matched snapshot under this packing standard (e.g. 1.1) when the catalog torrent uses a different one, so the same files join cross-ecosystem swarms too (0 extra disk; one extra hashing pass per repo)")
 	var trustedSymlinkRootFlags multiStringFlag
 	fs.Var(&trustedSymlinkRootFlags, "trusted-symlink-root", "Extra directory that snapshot symlinks may resolve into when staging (repeatable; e.g. a read-only archive of hf download --local-dir folders exposed through a hub-layout symlink view)")
 	if err := parseFlagsFlexible(fs, args); err != nil {
@@ -2686,6 +2687,12 @@ func cmdSeedHFCache(args []string) error {
 	trustedSymlinkRoots, err := resolveTrustedSymlinkRoots(trustedSymlinkRootFlags)
 	if err != nil {
 		return err
+	}
+	alsoPackProfile := ""
+	if strings.TrimSpace(*alsoPack) != "" {
+		if alsoPackProfile, err = torrentpack.NormalizePackProfile(*alsoPack); err != nil {
+			return fmt.Errorf("invalid --also-pack: %w", err)
+		}
 	}
 	packingVersionExplicit := false
 	fs.Visit(func(f *flag.Flag) {
@@ -2833,6 +2840,24 @@ func cmdSeedHFCache(args []string) error {
 		fmt.Printf("  -> %s [%s] (%.1f MB verified, infohash_v2=%s)\n",
 			tPath, cand.statusLabel, float64(cand.matchedBytes)/1e6, cand.infoHashV2[:16]+"...")
 
+		if alsoPackProfile != "" && cand.matchedSwarm && usedProfile != alsoPackProfile {
+			extra, extraErr := packAlsoCandidate(s, cand, alsoPackProfile, webSeeds, hashCache)
+			if extraErr != nil {
+				fmt.Printf("  warning (%s): --also-pack %s: %v\n", s.RepoID, alsoPackProfile, extraErr)
+			} else if _, dup := readyByInfoHash[extra.infoHashV2]; !dup {
+				if extra.reusedFiles > 0 {
+					fmt.Printf("  reused saved hashes for %d/%d unchanged files (packing %s)\n", extra.reusedFiles, len(extra.stageFiles), alsoPackProfile)
+				}
+				readyByInfoHash[extra.infoHashV2] = len(ready)
+				ready = append(ready, extra)
+				xPath := filepath.Join(*outDir, extra.torrentName+".packing-"+alsoPackProfile+".openface.torrent")
+				if err := os.WriteFile(xPath, extra.torrentBytes, 0o644); err != nil {
+					return err
+				}
+				fmt.Printf("  -> %s [%s] (infohash_v2=%s)\n", xPath, extra.statusLabel, extra.infoHashV2[:16]+"...")
+			}
+		}
+
 		if *publishURL != "" {
 			files := make([]manifest.FileEntry, 0, len(packRes.Files))
 			for _, f := range packRes.Files {
@@ -2888,7 +2913,7 @@ func cmdSeedHFCache(args []string) error {
 
 	var toSeed []*cacheSeedCandidate
 	for _, item := range ready {
-		if item.matchedSwarm || *includeUnverified || apiBase == "" {
+		if item.matchedSwarm || item.alsoPackOf != nil || *includeUnverified || apiBase == "" {
 			toSeed = append(toSeed, item)
 		}
 	}
@@ -3110,6 +3135,33 @@ type cacheSeedCandidate struct {
 	// prehashed: torrentBytes has the same infohash as this run's own pack of the snapshot,
 	// so its piece hashes were computed from exactly the staged files and need no re-check.
 	prehashed bool
+	// alsoPackOf is the catalog candidate this --also-pack torrent shadows. When both share a
+	// torrent name they share one staging dir, so this one is merged in rather than re-staged.
+	alsoPackOf  *cacheSeedCandidate
+	reusedFiles int
+}
+
+// packAlsoCandidate packs the snapshot again under profile and returns it as an extra,
+// self-packed seed candidate alongside the catalog-matched primary.
+func packAlsoCandidate(s hfclient.CachedSnapshot, primary *cacheSeedCandidate, profile string, webSeeds []string, hashCache torrentpack.HashCache) (*cacheSeedCandidate, error) {
+	packRes, err := torrentpack.PackDirectory(s.SnapshotPath, torrentpack.PackOptions{
+		Name:        torrentpack.CanonicalRepoName(s.RepoID, s.Revision),
+		Profile:     profile,
+		WebSeeds:    webSeeds,
+		HashCache:   hashCache,
+		Concurrency: defaultHashConcurrency(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if problems := hfclient.VerifySnapshotBlobIntegrity(s.SnapshotPath, packRes.Files); len(problems) > 0 {
+		return nil, fmt.Errorf("CORRUPTED BLOB DETECTED (%s)", strings.Join(problems, "; "))
+	}
+	c := defaultCacheSeedCandidate(s, packRes)
+	c.statusLabel = "PACKING " + profile + " CROSS-ECOSYSTEM"
+	c.alsoPackOf = primary
+	c.reusedFiles = packRes.ReusedFiles
+	return c, nil
 }
 
 type pendingCacheSnapshot struct {
@@ -3267,7 +3319,13 @@ func packAndEvaluateCachedSnapshot(
 
 func stageCacheSeedCandidate(seedRoot string, item *cacheSeedCandidate, trustedRoots ...string) (string, error) {
 	targetRoot := filepath.Join(seedRoot, item.torrentName)
-	if err := stageZeroCopySymlinkTree(item.snap.SnapshotPath, targetRoot, item.stageFiles, trustedRoots...); err != nil {
+	stage := stageZeroCopySymlinkTree
+	if item.alsoPackOf != nil && item.alsoPackOf.torrentName == item.torrentName {
+		// The catalog torrent already staged this dir (and may be seeding from it): add our
+		// files and .pad entries without wiping it.
+		stage = mergeZeroCopySymlinkTree
+	}
+	if err := stage(item.snap.SnapshotPath, targetRoot, item.stageFiles, trustedRoots...); err != nil {
 		return "", err
 	}
 	if len(item.torrentBytes) > 0 {
@@ -3570,6 +3628,16 @@ func submitArchiveJobToCatalog(ctx context.Context, httpClient *http.Client, api
 // arbitrary host files via planted symlinks. trustedRoots (already absolute and symlink-resolved,
 // see resolveTrustedSymlinkRoots) are operator-approved extra directories a source may resolve into.
 func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpack.PackedFile, trustedRoots ...string) error {
+	return stageZeroCopySymlinkTreeMode(snapshotDir, targetRoot, files, false, trustedRoots)
+}
+
+// mergeZeroCopySymlinkTree is stageZeroCopySymlinkTree without clearing targetRoot first:
+// entries that already resolve to the same source file are kept, anything else is an error.
+func mergeZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpack.PackedFile, trustedRoots ...string) error {
+	return stageZeroCopySymlinkTreeMode(snapshotDir, targetRoot, files, true, trustedRoots)
+}
+
+func stageZeroCopySymlinkTreeMode(snapshotDir, targetRoot string, files []torrentpack.PackedFile, merge bool, trustedRoots []string) error {
 	cleanRoot := filepath.Clean(targetRoot)
 	if cleanRoot == "" || cleanRoot == "." || cleanRoot == string(filepath.Separator) {
 		return fmt.Errorf("unsafe symlink staging root %q", targetRoot)
@@ -3589,8 +3657,10 @@ func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpac
 		allowedSourceRoot = filepath.Dir(filepath.Dir(realSnap))
 	}
 	// Clear any stale symlinks from prior partial/different runs inside our staging subdir only.
-	if err := os.RemoveAll(cleanRoot); err != nil {
-		return err
+	if !merge {
+		if err := os.RemoveAll(cleanRoot); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(cleanRoot, 0o755); err != nil {
 		return err
@@ -3618,6 +3688,19 @@ func stageZeroCopySymlinkTree(snapshotDir, targetRoot string, files []torrentpac
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
+		}
+		if merge {
+			if lfi, lerr := os.Lstat(dst); lerr == nil {
+				if lfi.Mode()&os.ModeSymlink != 0 {
+					if target, rerr := os.Readlink(dst); rerr == nil && target == realSrc {
+						seenSources[realSrc] = true
+						continue
+					}
+				} else if lfi.Mode().IsRegular() && lfi.Size() == fi.Size() {
+					continue // independent copy of a duplicate blob made by the primary staging
+				}
+				return fmt.Errorf("merge staging: %s already exists and does not match %q", dst, f.Path)
+			}
 		}
 		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove existing destination %s: %w", dst, err)
